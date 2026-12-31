@@ -385,6 +385,12 @@ class MainActivity : AppCompatActivity() {
     private var netWatch: ConnectivityManager.NetworkCallback? = null
     private val REJOIN_FOR = 3 * 60 * 60_000L   // was 10 min; a group stayed gone 95 min (11-27)
     private val SCAN_FOR = 60_000L
+    // 1.29 (same as RadioWizard 1.21, 12-30 log: "BedroomBeatZ is back: rejoining" in the same instant as the drop, then nothing ever again): Android
+    // still had the speaker down as picked, so picking it did nothing and every later try waited for that one.
+    private val REJOIN_WAIT = 20_000L
+    private var rejoinAt = 0L
+    private var rejoinHangs = 0
+    private val rejoinHung = Runnable { rejoinCheckHung() }
 
     private fun ownStop() = SystemClock.elapsedRealtime() - controllerAt < 120_000
 
@@ -519,7 +525,22 @@ class MainActivity : AppCompatActivity() {
     }
     private val scanStop = Runnable { try { MediaRouter.getInstance(this).removeCallback(routeWatch) } catch (e: Exception) {} }
 
+    /** A rejoin with no answer after 20 s: let go of the half-picked speaker and try again (3 times right away; after
+     *  that only when the network or the screen comes back, so nothing keeps running). */
+    private fun rejoinCheckHung() {
+        if (!rejoining || rejoinId == null || session != null) return
+        if (SystemClock.elapsedRealtime() - rejoinAt < REJOIN_WAIT) return
+        rejoining = false; rejoinHangs++
+        log("rejoining $rejoinName got no answer in 20 s" + if (rejoinHangs <= 3) ", trying again" else ", trying again when the screen or network comes on")
+        try {
+            val router = MediaRouter.getInstance(this)
+            if (!router.selectedRoute.isDefaultOrBluetooth) router.unselect(MediaRouter.UNSELECT_REASON_DISCONNECTED)
+        } catch (e: Exception) {}
+        if (rejoinHangs <= 3) main.postDelayed({ rejoinScan() }, 2000)
+    }
+
     private fun rejoinScan() {
+        rejoinCheckHung()   // the 20 s timer runs late when the phone sleeps
         if (rejoinId == null || rejoining || session != null) return
         val selector = castContext.mergedSelector ?: return
         val router = MediaRouter.getInstance(this)
@@ -535,7 +556,8 @@ class MainActivity : AppCompatActivity() {
         // 1.18: a speaker group can come back under a new id (11-17 01:03: Reverend dropped, came back as another id)
         val byName = dev.deviceId != id && (dev.friendlyName ?: route.name) == rejoinName
         if (dev.deviceId != id && !byName) return false
-        rejoining = true
+        rejoining = true; rejoinAt = SystemClock.elapsedRealtime()
+        main.removeCallbacks(rejoinHung); main.postDelayed(rejoinHung, REJOIN_WAIT + 100)
         scanStop.run(); main.removeCallbacks(scanStop)
         log("$rejoinName is back" + (if (byName) " (under a new id)" else "") + ": rejoining")
         try { MediaRouter.getInstance(this).selectRoute(route) } catch (e: Exception) { rejoining = false; return false }
@@ -544,7 +566,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopRejoin(keepAlive: Boolean) {
         val was = rejoinId != null
-        rejoinId = null; rejoining = false
+        rejoinId = null; rejoining = false; rejoinHangs = 0
+        main.removeCallbacks(rejoinHung)
         main.removeCallbacks(rejoinTimeout); main.removeCallbacks(scanStop); scanStop.run()
         netWatch?.let { try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } catch (e: Exception) {} }
         netWatch = null
@@ -555,7 +578,7 @@ class MainActivity : AppCompatActivity() {
         override fun onSessionStarting(s: CastSession) = sendSession("SESSION_STARTING", null)
         override fun onSessionStarted(s: CastSession, sessionId: String) {
             main.removeCallbacks(giveUpSuspended)
-            val wasRejoin = rejoining
+            val wasRejoin = rejoining || (rejoinId != null && pickId == 0)   // also one that answers after the 20 s
             stopRejoin(keepAlive = true)
             attach(s)
             if (wasRejoin) {   // the page treats it like reopening the app: it picks up what the speaker is playing
@@ -567,8 +590,8 @@ class MainActivity : AppCompatActivity() {
             sendStatus()
         }
         override fun onSessionStartFailed(s: CastSession, error: Int) {
-            if (rejoining) {   // our own rejoin didn't take: quietly try again while the window lasts
-                rejoining = false
+            if (rejoining || (rejoinId != null && session == null && pickId == 0)) {   // our own rejoin didn't take: quietly try again while the window lasts
+                rejoining = false; main.removeCallbacks(rejoinHung)
                 log("rejoin failed (code $error), trying again")
                 main.postDelayed({ rejoinScan() }, 15000)
                 return
